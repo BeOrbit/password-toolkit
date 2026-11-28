@@ -1,0 +1,14 @@
+SAMPLE BREACH LOG - FOR CLASS DEMO ONLY (no real accounts)
+=========================================================
+2026-10-01 10:14:22 LOGIN FAILED user=jsmith@example.com ip=10.0.0.5
+2026-10-01 10:15:03 LOGIN FAILED user=amartin@gmail.com ip=10.0.0.9
+2026-10-01 10:15:47 LOGIN OK     user=jsmith@example.com ip=10.0.0.5
+2026-10-01 11:02:10 RESET REQ    user=carl.short@stevenson.edu
+2026-10-01 11:44:51 LOGIN FAILED user=admin@example.com ip=172.16.4.2
+2026-10-02 09:21:05 LOGIN FAILED user=amartin@gmail.com ip=203.0.113.7
+2026-10-02 09:30:18 LOGIN FAILED user=guest@yahoo.com ip=203.0.113.7
+2026-10-02 14:07:33 RESET REQ    user=jsmith@example.com
+2026-10-03 08:55:12 LOGIN OK     user=carl.short@stevenson.edu
+2026-10-03 16:40:59 LOGIN FAILED user=j.mentore@stevenson.edu ip=198.51.100.3
+2026-10-03 16:41:40 LOGIN FAILED user=admin@example.com ip=172.16.4.2
+2026-10-04 07:12:00 LOGIN OK     user=guest@yahoo.com ip=203.0.113.7

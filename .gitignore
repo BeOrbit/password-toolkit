@@ -1,0 +1,9 @@
+# Virtual environment and Python cache
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# Personal vault data (never commit stored passwords)
+vault.txt
+vault.db
