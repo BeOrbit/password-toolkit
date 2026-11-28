@@ -279,3 +279,78 @@ def test_migrate_skips_when_database_has_data(tmp_path):
     moved = toolkit.migrate_text_vault(str(text_path), db_path)
     assert moved == 0
     assert text_path.exists()
+
+
+# ---------- Tests for the Vault Report (Module 10: pandas) ----------
+
+def make_report_vault():
+    """Build a small vault with known strengths for the report tests."""
+    return [
+        toolkit.SecureCredential("Email", "u1", "Abcd1234!xyz"),  # 12, Very Strong
+        toolkit.SecureCredential("Bank", "u2", "password"),       # 8, Very Weak
+        toolkit.SecureCredential("Store", "u3", "abcdefgh"),      # 8, Weak
+        toolkit.SecureCredential("Game", "u4", "Abcd1234"),       # 8, Strong
+        toolkit.SecureCredential("Forum", "u5", "abc"),           # 3, Very Weak
+    ]
+
+
+def test_build_vault_dataframe_columns_and_rows():
+    """The DataFrame has one row per credential and the report columns."""
+    dataframe = toolkit.build_vault_dataframe(make_report_vault())
+    assert list(dataframe.columns) == toolkit.REPORT_COLUMNS
+    assert len(dataframe) == len(make_report_vault())
+    assert dataframe.loc[0, "length"] == len("Abcd1234!xyz")
+
+
+def test_build_vault_dataframe_hides_passwords():
+    """No full password appears anywhere in the DataFrame."""
+    dataframe = toolkit.build_vault_dataframe(make_report_vault())
+    assert "Abcd1234!xyz" not in dataframe.to_string()
+    assert "password" not in dataframe["masked"].tolist()
+
+
+def test_summarize_vault_average_length():
+    """Average length is the mean of every password length."""
+    vault = make_report_vault()
+    dataframe = toolkit.build_vault_dataframe(vault)
+    average_length, label_counts, weakest = toolkit.summarize_vault(dataframe)
+    lengths = [len(credential.password) for credential in vault]
+    assert average_length == pytest.approx(sum(lengths) / len(lengths))
+
+
+def test_summarize_vault_label_counts():
+    """Labels are counted and listed from weakest to strongest."""
+    dataframe = toolkit.build_vault_dataframe(make_report_vault())
+    average_length, label_counts, weakest = toolkit.summarize_vault(dataframe)
+    assert label_counts == {"Very Weak": 2, "Weak": 1,
+                            "Strong": 1, "Very Strong": 1}
+    assert list(label_counts) == ["Very Weak", "Weak", "Strong", "Very Strong"]
+
+
+def test_summarize_vault_weakest_entries():
+    """The weakest entries are the lowest scores, shortest first on ties."""
+    dataframe = toolkit.build_vault_dataframe(make_report_vault())
+    average_length, label_counts, weakest = toolkit.summarize_vault(dataframe)
+    assert len(weakest) == toolkit.WEAKEST_ENTRY_COUNT
+    assert weakest["service"].tolist() == ["Bank", "Forum", "Store"]
+
+
+def test_summarize_vault_empty():
+    """An empty vault gives a zero average and no labels or entries."""
+    dataframe = toolkit.build_vault_dataframe([])
+    average_length, label_counts, weakest = toolkit.summarize_vault(dataframe)
+    assert average_length == 0.0
+    assert label_counts == {}
+    assert weakest.empty
+
+
+def test_do_vault_report_output(tmp_path, monkeypatch, capsys):
+    """The menu action prints the report from the SQLite vault."""
+    db_path = str(tmp_path / "vault.db")
+    monkeypatch.setattr(toolkit, "VAULT_DB_FILE", db_path)
+    toolkit.save_vault(db_path, make_report_vault())
+    toolkit.do_vault_report()
+    output = capsys.readouterr().out
+    assert "Average password length: 7.8" in output
+    assert "Very Weak: 2" in output
+    assert "Abcd1234!xyz" not in output

@@ -24,7 +24,10 @@
 #                   character classes and extracts emails from the log.
 #   Module 9      - Git/GitHub: the project is a git repository with one
 #                   commit per feature, pushed to GitHub (account BeOrbit).
-#   Module 11     - Databases/SQL: the VaultDB class stores the vault in
+#   Module 10     - Data Analysis: the Vault Report loads the vault into a
+#                   pandas DataFrame and shows the average password length,
+#                   the count per strength label, and the weakest entries.
+#   Module 11    - Databases/SQL: the VaultDB class stores the vault in
 #                   SQLite (CREATE TABLE, INSERT with ? placeholders,
 #                   SELECT and DELETE queries, connection closed in __del__).
 
@@ -34,6 +37,8 @@ import re
 import sqlite3
 import string
 
+import pandas as pd
+
 # ----- Menu option constants -----
 MENU_CHECK = 1
 MENU_GENERATE = 2
@@ -42,9 +47,11 @@ MENU_VIEW = 4
 MENU_SEARCH = 5
 MENU_DELETE = 6
 MENU_ANALYZE = 7
-MENU_EXIT = 8
+MENU_REPORT = 8
+MENU_EXIT = 9
 VALID_MENU_OPTIONS = (MENU_CHECK, MENU_GENERATE, MENU_SAVE, MENU_VIEW,
-                      MENU_SEARCH, MENU_DELETE, MENU_ANALYZE, MENU_EXIT)
+                      MENU_SEARCH, MENU_DELETE, MENU_ANALYZE, MENU_REPORT,
+                      MENU_EXIT)
 
 # ----- Password rule constants -----
 MIN_PASSWORD_LENGTH = 8
@@ -93,6 +100,13 @@ SQL_COUNT = "SELECT COUNT(*) FROM credentials"
 SQL_DELETE_SERVICE = "DELETE FROM credentials WHERE LOWER(service) = LOWER(?)"
 SQL_DELETE_ALL = "DELETE FROM credentials"
 FIRST_COLUMN = 0
+
+# ----- Vault Report constants (Module 10) -----
+WEAKEST_ENTRY_COUNT = 3
+AVERAGE_DECIMAL_PLACES = 1
+REPORT_COLUMNS = ["service", "username", "masked", "length", "score", "label"]
+WEAKEST_SORT_COLUMNS = ["score", "length"]
+WEAKEST_DISPLAY_COLUMNS = ["service", "username", "masked", "label"]
 
 # ----- A set of common weak passwords (Module 5/6: set) -----
 COMMON_WEAK_PASSWORDS = {
@@ -671,6 +685,78 @@ def delete_credential(filename, service):
     return removed_count
 
 
+def build_vault_dataframe(vault):
+    """Load the vault into a pandas DataFrame (Module 10).
+
+    Passwords are stored masked, so the report never shows them in
+    full.
+
+    Args:
+        vault (list): the stored SecureCredential objects.
+
+    Returns:
+        pandas.DataFrame: one row per credential with the columns in
+            REPORT_COLUMNS (empty, with those columns, if the vault is
+            empty).
+    """
+    rows = []
+    for credential in vault:
+        rows.append({
+            "service": credential.service,
+            "username": credential.username,
+            "masked": credential.masked_password(),
+            "length": len(credential.password),
+            "score": credential.strength_score,
+            "label": credential.strength_label,
+        })
+    return pd.DataFrame(rows, columns=REPORT_COLUMNS)
+
+
+def strength_label_order():
+    """Return each strength label once, from weakest to strongest.
+
+    Returns:
+        list: the unique labels in STRENGTH_LABELS order.
+    """
+    ordered = []
+    for score in sorted(STRENGTH_LABELS):
+        label = STRENGTH_LABELS[score]
+        if label not in ordered:
+            ordered.append(label)
+    return ordered
+
+
+def summarize_vault(dataframe):
+    """Calculate the Vault Report statistics with pandas.
+
+    Args:
+        dataframe (pandas.DataFrame): the vault from
+            build_vault_dataframe().
+
+    Returns:
+        tuple: (average_length, label_counts, weakest) where
+               average_length is a float (0.0 for an empty vault),
+               label_counts is a dict of label -> count ordered weakest
+               to strongest, and weakest is a DataFrame of up to
+               WEAKEST_ENTRY_COUNT rows with the lowest scores.
+    """
+    average_length = 0.0
+    label_counts = {}
+    weakest = dataframe.head(0)
+
+    if not dataframe.empty:
+        average_length = float(dataframe["length"].mean())
+        counts = dataframe["label"].value_counts()
+        for label in strength_label_order():
+            if label in counts.index:
+                label_counts[label] = int(counts[label])
+        weakest = dataframe.sort_values(by=WEAKEST_SORT_COLUMNS,
+                                        kind="stable")
+        weakest = weakest.head(WEAKEST_ENTRY_COUNT)
+
+    return (average_length, label_counts, weakest)
+
+
 def service_sort_key(credential):
     """Return the key used to sort credentials by service name.
 
@@ -738,6 +824,7 @@ def display_menu():
     print(str(MENU_SEARCH) + ") Search the vault by service")
     print(str(MENU_DELETE) + ") Delete a credential")
     print(str(MENU_ANALYZE) + ") Analyze a breach log file")
+    print(str(MENU_REPORT) + ") Vault Report (password statistics)")
     print(str(MENU_EXIT) + ") Exit")
     print("-" * LINE_WIDTH)
 
@@ -863,6 +950,31 @@ def do_analyze_log():
             print("  " + domain + ": " + str(domain_counts[domain]))
 
 
+def do_vault_report():
+    """Handle the 'Vault Report' menu action (Module 10: pandas).
+
+    Side effects:
+        Reads the vault database and prints the report.
+    """
+    vault = load_vault(VAULT_DB_FILE)
+    print("")
+    if len(vault) == 0:
+        print("The vault is empty. Save a credential first.")
+    else:
+        dataframe = build_vault_dataframe(vault)
+        average_length, label_counts, weakest = summarize_vault(dataframe)
+        print("VAULT REPORT".center(LINE_WIDTH))
+        print("-" * LINE_WIDTH)
+        print("Credentials stored: " + str(len(dataframe)))
+        print("Average password length: " +
+              str(round(average_length, AVERAGE_DECIMAL_PLACES)))
+        print("Count per strength label:")
+        for label in label_counts:
+            print("  " + label + ": " + str(label_counts[label]))
+        print("Weakest entries:")
+        print(weakest[WEAKEST_DISPLAY_COLUMNS].to_string(index=False))
+
+
 def main():
     """Run the toolkit menu until the user chooses to exit."""
     print("Welcome to the Password Security Toolkit.")
@@ -884,6 +996,8 @@ def main():
             do_delete_credential()
         elif choice == MENU_ANALYZE:
             do_analyze_log()
+        elif choice == MENU_REPORT:
+            do_vault_report()
         elif choice == MENU_EXIT:
             running = False
 
