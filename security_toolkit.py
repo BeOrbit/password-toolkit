@@ -1,11 +1,11 @@
 # Javon Mentore
 # IS 241
-# 10/25/26
+# 11/28/26
 #
 # FINAL PROJECT: Password Security Toolkit
 #
 # A menu-driven program that helps a user check password strength,
-# generate strong passwords, store credentials in a simple text vault,
+# generate strong passwords, store credentials in a SQLite vault,
 # search and delete vault entries, warn about reused passwords, and
 # scan a breach log file for leaked emails.
 #
@@ -22,9 +22,16 @@
 #                   calls super(), and overrides __str__.
 #   Module 8      - Regular Expressions: the re module checks password
 #                   character classes and extracts emails from the log.
+#   Module 9      - Git/GitHub: the project is a git repository with one
+#                   commit per feature, pushed to GitHub (account BeOrbit).
+#   Module 11     - Databases/SQL: the VaultDB class stores the vault in
+#                   SQLite (CREATE TABLE, INSERT with ? placeholders,
+#                   SELECT and DELETE queries, connection closed in __del__).
 
+import os
 import random
 import re
+import sqlite3
 import string
 
 # ----- Menu option constants -----
@@ -62,11 +69,30 @@ HAS_SPECIAL = r"[^A-Za-z0-9]"
 EMAIL_PATTERN = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
 
 # ----- File and formatting constants -----
-VAULT_FILE = "vault.txt"
+VAULT_DB_FILE = "vault.db"
+LEGACY_VAULT_FILE = "vault.txt"
+MIGRATED_SUFFIX = ".migrated"
 FIELD_SEPARATOR = "|"
 FIELD_COUNT = 3
 EMAIL_DOMAIN_INDEX = 1
 LINE_WIDTH = 60
+
+# ----- SQL constants (Module 11) -----
+SQL_CREATE_TABLE = """
+    CREATE TABLE IF NOT EXISTS credentials (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        service  TEXT NOT NULL,
+        username TEXT NOT NULL,
+        password TEXT NOT NULL
+    )
+"""
+SQL_INSERT = ("INSERT INTO credentials (service, username, password) "
+              "VALUES (?, ?, ?)")
+SQL_SELECT_ALL = "SELECT service, username, password FROM credentials ORDER BY id"
+SQL_COUNT = "SELECT COUNT(*) FROM credentials"
+SQL_DELETE_SERVICE = "DELETE FROM credentials WHERE LOWER(service) = LOWER(?)"
+SQL_DELETE_ALL = "DELETE FROM credentials"
+FIRST_COLUMN = 0
 
 # ----- A set of common weak passwords (Module 5/6: set) -----
 COMMON_WEAK_PASSWORDS = {
@@ -144,6 +170,166 @@ class SecureCredential(Credential):
         """Return a readable line with the password masked."""
         return (self.service + " | " + self.username + " | " +
                 self.masked_password() + " | " + self.strength_label)
+
+
+class VaultDBError(Exception):
+    """Raised when the vault database cannot be opened or used."""
+
+
+class VaultDB:
+    """Stores credentials in a SQLite database (Module 11: Databases/SQL).
+
+    Attributes:
+        filename (str): the path to the SQLite database file.
+        connection (sqlite3.Connection): the open connection, or None
+            once the database has been closed.
+    """
+
+    def __init__(self, filename):
+        """Open (or create) the database and make sure the table exists.
+
+        Args:
+            filename (str): the path to the SQLite database file.
+
+        Side effects:
+            Creates the database file and the credentials table if
+            they do not exist yet.
+
+        Raises:
+            VaultDBError: if the file cannot be opened or is not a
+                valid SQLite database.
+        """
+        self.filename = filename
+        self.connection = None
+        try:
+            self.connection = sqlite3.connect(filename)
+            self.connection.execute(SQL_CREATE_TABLE)
+            self.connection.commit()
+        except sqlite3.Error as error:
+            self.close()
+            raise VaultDBError("Could not open the vault database '" +
+                               filename + "' (" + str(error) + "). "
+                               "The file may be damaged or not a database.")
+
+    def _run(self, sql, parameters=()):
+        """Run one SQL statement and commit it.
+
+        Args:
+            sql (str): the SQL statement (with ? placeholders).
+            parameters (tuple): the values for the placeholders.
+
+        Returns:
+            sqlite3.Cursor: the cursor, so callers can fetch rows.
+
+        Side effects:
+            Commits the change to the database file.
+
+        Raises:
+            VaultDBError: if the database is closed or the query fails.
+        """
+        if self.connection is None:
+            raise VaultDBError("The vault database is already closed.")
+        try:
+            cursor = self.connection.execute(sql, parameters)
+            self.connection.commit()
+        except sqlite3.Error as error:
+            raise VaultDBError("Vault database error: " + str(error))
+        return cursor
+
+    def add_credential(self, credential):
+        """Insert one credential using ? placeholders.
+
+        Args:
+            credential (Credential): the credential to store.
+
+        Returns:
+            int: the id of the new row.
+
+        Side effects:
+            Adds a row to the credentials table.
+        """
+        cursor = self._run(SQL_INSERT, (credential.service,
+                                        credential.username,
+                                        credential.password))
+        return cursor.lastrowid
+
+    def get_all_credentials(self):
+        """Select every stored credential in the order it was saved.
+
+        Returns:
+            list: a list of SecureCredential objects.
+        """
+        cursor = self._run(SQL_SELECT_ALL)
+        credentials = []
+        for service, username, password in cursor.fetchall():
+            credentials.append(SecureCredential(service, username, password))
+        return credentials
+
+    def count(self):
+        """Return how many credentials are stored.
+
+        Returns:
+            int: the number of rows in the credentials table.
+        """
+        cursor = self._run(SQL_COUNT)
+        return cursor.fetchone()[FIRST_COLUMN]
+
+    def delete_service(self, service):
+        """Delete every credential for a service (case-insensitive).
+
+        Args:
+            service (str): the service name to remove.
+
+        Returns:
+            int: how many rows were deleted.
+
+        Side effects:
+            Removes rows from the credentials table.
+        """
+        cursor = self._run(SQL_DELETE_SERVICE, (service,))
+        return cursor.rowcount
+
+    def replace_all(self, credentials):
+        """Replace the whole vault with a new list of credentials.
+
+        The delete and the inserts run in one transaction, so a failure
+        leaves the old vault unchanged.
+
+        Args:
+            credentials (list): the credentials to store.
+
+        Side effects:
+            Deletes every row, then inserts the given credentials.
+
+        Raises:
+            VaultDBError: if the database is closed or the write fails.
+        """
+        if self.connection is None:
+            raise VaultDBError("The vault database is already closed.")
+        rows = []
+        for credential in credentials:
+            rows.append((credential.service, credential.username,
+                         credential.password))
+        try:
+            with self.connection:
+                self.connection.execute(SQL_DELETE_ALL)
+                self.connection.executemany(SQL_INSERT, rows)
+        except sqlite3.Error as error:
+            raise VaultDBError("Vault database error: " + str(error))
+
+    def close(self):
+        """Close the database connection if it is open.
+
+        Side effects:
+            Closes the connection and sets it to None.
+        """
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    def __del__(self):
+        """Close the connection when the object is garbage collected."""
+        self.close()
 
 
 def rate_password(password):
@@ -264,14 +450,16 @@ def analyze_breach_log(filename):
     return (total_found, unique_count, domain_counts)
 
 
-def load_vault(filename):
-    """Read stored credentials from the vault file.
+def read_text_vault(filename):
+    """Read credentials from an old-style vault.txt file.
+
+    This is only used to move an existing text vault into SQLite.
 
     Args:
-        filename (str): the vault file path.
+        filename (str): the text vault file path.
 
     Returns:
-        list: a list of SecureCredential objects (empty if no file yet).
+        list: a list of SecureCredential objects (empty if no file).
     """
     vault = []
 
@@ -293,46 +481,134 @@ def load_vault(filename):
     return vault
 
 
-def save_credential(filename, credential):
-    """Append one credential to the vault file.
+def open_vault_db(filename):
+    """Open the vault database and print a clear message on failure.
 
     Args:
-        filename (str): the vault file path.
+        filename (str): the SQLite database file path.
+
+    Returns:
+        VaultDB: the open database, or None if it could not be opened.
+
+    Side effects:
+        Prints an error message if the database cannot be opened.
+    """
+    database = None
+    try:
+        database = VaultDB(filename)
+    except VaultDBError as error:
+        print(error)
+    return database
+
+
+def migrate_text_vault(text_filename, db_filename):
+    """Move credentials from an old vault.txt into the SQLite vault.
+
+    The move only happens when the text file exists and the database
+    is empty. Afterward the text file is renamed with MIGRATED_SUFFIX
+    so it is kept as a backup but never imported twice.
+
+    Args:
+        text_filename (str): the old text vault file path.
+        db_filename (str): the SQLite database file path.
+
+    Returns:
+        int: how many credentials were moved (0 if none).
+
+    Side effects:
+        Inserts rows into the database, renames the text file, and
+        prints a message.
+    """
+    moved_count = 0
+    if os.path.exists(text_filename):
+        database = open_vault_db(db_filename)
+        if database is not None:
+            try:
+                if database.count() == 0:
+                    old_vault = read_text_vault(text_filename)
+                    database.replace_all(old_vault)
+                    moved_count = len(old_vault)
+                    os.rename(text_filename, text_filename + MIGRATED_SUFFIX)
+                    print("Moved " + str(moved_count) + " credential(s) from '" +
+                          text_filename + "' into '" + db_filename + "'.")
+            except (VaultDBError, OSError) as error:
+                print("Could not move the old vault: " + str(error))
+            database.close()
+    return moved_count
+
+
+def load_vault(filename):
+    """Read every stored credential from the SQLite vault.
+
+    Args:
+        filename (str): the SQLite database file path.
+
+    Returns:
+        list: a list of SecureCredential objects (empty if the vault
+              is empty or the database cannot be read).
+
+    Side effects:
+        Creates the database file if it does not exist yet. Prints a
+        message if the database cannot be read.
+    """
+    vault = []
+    database = open_vault_db(filename)
+    if database is not None:
+        try:
+            vault = database.get_all_credentials()
+        except VaultDBError as error:
+            print(error)
+        database.close()
+    return vault
+
+
+def save_credential(filename, credential):
+    """Insert one credential into the SQLite vault.
+
+    Args:
+        filename (str): the SQLite database file path.
         credential (Credential): the credential to store.
 
     Returns:
         bool: True if the write worked, False otherwise.
+
+    Side effects:
+        Adds a row to the database. Prints a message on failure.
     """
     saved = False
-    try:
-        vault_file = open(filename, "a")
-        vault_file.write(credential.to_record() + "\n")
-        vault_file.close()
-        saved = True
-    except IOError:
-        print("Could not write to the vault file.")
+    database = open_vault_db(filename)
+    if database is not None:
+        try:
+            database.add_credential(credential)
+            saved = True
+        except VaultDBError as error:
+            print(error)
+        database.close()
     return saved
 
 
 def save_vault(filename, vault):
-    """Overwrite the vault file with a whole list of credentials.
+    """Replace the whole SQLite vault with a list of credentials.
 
     Args:
-        filename (str): the vault file path.
-        vault (list): the credentials to write.
+        filename (str): the SQLite database file path.
+        vault (list): the credentials to store.
 
     Returns:
         bool: True if the write worked, False otherwise.
+
+    Side effects:
+        Deletes and rewrites every row. Prints a message on failure.
     """
     saved = False
-    try:
-        vault_file = open(filename, "w")
-        for credential in vault:
-            vault_file.write(credential.to_record() + "\n")
-        vault_file.close()
-        saved = True
-    except IOError:
-        print("Could not write to the vault file.")
+    database = open_vault_db(filename)
+    if database is not None:
+        try:
+            database.replace_all(vault)
+            saved = True
+        except VaultDBError as error:
+            print(error)
+        database.close()
     return saved
 
 
@@ -372,27 +648,26 @@ def search_vault(vault, term):
 
 
 def delete_credential(filename, service):
-    """Remove every credential for a service and rewrite the file.
+    """Remove every credential for a service with a SQL DELETE.
 
     Args:
-        filename (str): the vault file path.
+        filename (str): the SQLite database file path.
         service (str): the service name to remove (case-insensitive).
 
     Returns:
-        int: how many credentials were removed.
+        int: how many credentials were removed (0 on error).
+
+    Side effects:
+        Deletes rows from the database. Prints a message on failure.
     """
-    vault = load_vault(filename)
-    kept = []
     removed_count = 0
-    lowered_service = service.lower()
-
-    for credential in vault:
-        if credential.service.lower() == lowered_service:
-            removed_count = removed_count + POINTS_PER_RULE
-        else:
-            kept.append(credential)
-
-    save_vault(filename, kept)
+    database = open_vault_db(filename)
+    if database is not None:
+        try:
+            removed_count = database.delete_service(service)
+        except VaultDBError as error:
+            print(error)
+        database.close()
     return removed_count
 
 
@@ -524,21 +799,21 @@ def do_save_credential():
     password = get_non_empty_text("Password: ")
 
     # Warn the user if this password is already used elsewhere.
-    existing_vault = load_vault(VAULT_FILE)
+    existing_vault = load_vault(VAULT_DB_FILE)
     reused = find_reused_password(existing_vault, password)
     if len(reused) > 0:
         print("Warning: you already use this password for: " +
               ", ".join(reused))
 
     credential = SecureCredential(service, username, password)
-    saved = save_credential(VAULT_FILE, credential)
+    saved = save_credential(VAULT_DB_FILE, credential)
     if saved:
         print("Saved. Stored as: " + str(credential))
 
 
 def do_view_vault():
     """Handle the 'view vault' menu action (sorted by service)."""
-    vault = load_vault(VAULT_FILE)
+    vault = load_vault(VAULT_DB_FILE)
     print("")
     if len(vault) == 0:
         print("The vault is empty. Save a credential first.")
@@ -552,7 +827,7 @@ def do_view_vault():
 def do_search_vault():
     """Handle the 'search vault' menu action."""
     term = get_non_empty_text("Service to search for: ")
-    vault = load_vault(VAULT_FILE)
+    vault = load_vault(VAULT_DB_FILE)
     results = search_vault(vault, term)
     print("")
     if len(results) == 0:
@@ -566,7 +841,7 @@ def do_search_vault():
 def do_delete_credential():
     """Handle the 'delete credential' menu action."""
     service = get_non_empty_text("Service to delete: ")
-    removed_count = delete_credential(VAULT_FILE, service)
+    removed_count = delete_credential(VAULT_DB_FILE, service)
     print("")
     if removed_count == 0:
         print("No stored credential for '" + service + "'.")
@@ -591,6 +866,7 @@ def do_analyze_log():
 def main():
     """Run the toolkit menu until the user chooses to exit."""
     print("Welcome to the Password Security Toolkit.")
+    migrate_text_vault(LEGACY_VAULT_FILE, VAULT_DB_FILE)
     running = True
     while running:
         choice = get_menu_choice()
