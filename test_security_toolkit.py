@@ -354,3 +354,149 @@ def test_do_vault_report_output(tmp_path, monkeypatch, capsys):
     assert "Average password length: 7.8" in output
     assert "Very Weak: 2" in output
     assert "Abcd1234!xyz" not in output
+
+
+# ---------- Tests for the Breach Check (Module 12: web, mocked) ----------
+
+import requests
+
+# SHA-1 of "password" is 5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8.
+PASSWORD_HASH = "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8"
+PASSWORD_PREFIX = PASSWORD_HASH[:toolkit.HASH_PREFIX_LENGTH]
+PASSWORD_SUFFIX = PASSWORD_HASH[toolkit.HASH_PREFIX_LENGTH:]
+LEAK_COUNT = 52256179
+
+
+class FakeResponse:
+    """A stand-in for requests.Response so tests never go online."""
+
+    def __init__(self, text, status_code=200):
+        self.text = text
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        """Raise HTTPError for 4xx/5xx codes like the real Response."""
+        if self.status_code >= 400:
+            raise requests.exceptions.HTTPError(
+                str(self.status_code) + " Server Error")
+
+
+def fake_range_body():
+    """A range API body that lists the 'password' suffix."""
+    return ("0018A45C4D1DEF81644B54AB7F969B88D65:1\r\n" +
+            PASSWORD_SUFFIX + ":" + str(LEAK_COUNT) + "\r\n" +
+            "011053FD0102E94D6AE2F8B83D76FAF94F6:0\r\n")
+
+
+def test_sha1_hash_known_value():
+    """sha1_hash() gives the standard uppercase SHA-1 digest."""
+    assert toolkit.sha1_hash("password") == PASSWORD_HASH
+
+
+def test_count_in_range_response_found_and_missing():
+    """The suffix count is read from the body; a missing suffix is 0."""
+    body = fake_range_body()
+    assert toolkit.count_in_range_response(body, PASSWORD_SUFFIX) == LEAK_COUNT
+    assert toolkit.count_in_range_response(body, "F" * len(PASSWORD_SUFFIX)) == 0
+
+
+def test_count_in_range_response_skips_bad_lines():
+    """Malformed lines are ignored instead of crashing."""
+    body = "garbage line\n" + PASSWORD_SUFFIX + ":notanumber\n"
+    assert toolkit.count_in_range_response(body, PASSWORD_SUFFIX) == 0
+
+
+def test_check_pwned_sends_only_prefix(monkeypatch):
+    """Only the 5-character prefix is sent; the count is reported."""
+    calls = []
+
+    def fake_get(url, headers=None, timeout=None):
+        calls.append((url, headers, timeout))
+        return FakeResponse(fake_range_body())
+
+    monkeypatch.setattr(toolkit.requests, "get", fake_get)
+    count, error_message = toolkit.check_pwned_password("password")
+    url, headers, timeout = calls[0]
+    assert count == LEAK_COUNT
+    assert error_message == ""
+    assert url == toolkit.PWNED_API_URL + PASSWORD_PREFIX
+    sent_part = url[len(toolkit.PWNED_API_URL):]
+    assert len(sent_part) == toolkit.HASH_PREFIX_LENGTH
+    assert PASSWORD_SUFFIX not in url
+    assert "password" not in sent_part
+    assert timeout == toolkit.REQUEST_TIMEOUT_SECONDS
+    assert "User-Agent" in headers
+
+
+def test_check_pwned_not_found(monkeypatch):
+    """A password whose suffix is not listed has a count of 0."""
+    monkeypatch.setattr(toolkit.requests, "get",
+                        lambda url, headers=None, timeout=None:
+                        FakeResponse("0018A45C4D1DEF81644B54AB7F969B88D65:3\r\n"))
+    count, error_message = toolkit.check_pwned_password("Zq9!unique-test-pw")
+    assert count == 0
+    assert error_message == ""
+
+
+@pytest.mark.parametrize("exception, expected_text", [
+    (requests.exceptions.ConnectionError("no network"), "internet connection"),
+    (requests.exceptions.Timeout("slow"), "timed out"),
+    (requests.exceptions.ConnectTimeout("slow connect"), "timed out"),
+    (requests.exceptions.RequestException("odd"), "failed"),
+])
+def test_check_pwned_network_errors(monkeypatch, exception, expected_text):
+    """No internet, timeouts, and other errors give clear messages."""
+    def fake_get(url, headers=None, timeout=None):
+        raise exception
+
+    monkeypatch.setattr(toolkit.requests, "get", fake_get)
+    count, error_message = toolkit.check_pwned_password("password")
+    assert count is None
+    assert expected_text in error_message
+
+
+def test_check_pwned_http_error(monkeypatch):
+    """A server error status is reported, not treated as 'not leaked'."""
+    monkeypatch.setattr(toolkit.requests, "get",
+                        lambda url, headers=None, timeout=None:
+                        FakeResponse("", status_code=503))
+    count, error_message = toolkit.check_pwned_password("password")
+    assert count is None
+    assert "503" in error_message
+
+
+def test_do_breach_check_output(monkeypatch, capsys):
+    """The menu action warns about a leaked password."""
+    monkeypatch.setattr("builtins.input", lambda prompt: "password")
+    monkeypatch.setattr(toolkit.requests, "get",
+                        lambda url, headers=None, timeout=None:
+                        FakeResponse(fake_range_body()))
+    toolkit.do_breach_check()
+    output = capsys.readouterr().out
+    assert "WARNING" in output
+    assert format(LEAK_COUNT, ",") in output
+
+
+def test_do_breach_check_offline_message(monkeypatch, capsys):
+    """The menu action explains the problem when offline."""
+    def fake_get(url, headers=None, timeout=None):
+        raise requests.exceptions.ConnectionError("no network")
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "password")
+    monkeypatch.setattr(toolkit.requests, "get", fake_get)
+    toolkit.do_breach_check()
+    assert "Breach check unavailable" in capsys.readouterr().out
+
+
+# ---------- Tests for the updated menu ----------
+
+def test_menu_rejects_invalid_then_accepts(monkeypatch, capsys):
+    """Bad menu entries are rejected; the new options are accepted."""
+    answers = iter(["abc", "99", str(toolkit.MENU_BREACH)])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    assert toolkit.get_menu_choice() == toolkit.MENU_BREACH
+    output = capsys.readouterr().out
+    assert "Please enter a number" in output
+    assert "Invalid option" in output
+    assert "Vault Report" in output
+    assert "Breach Check" in output

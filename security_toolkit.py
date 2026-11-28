@@ -30,7 +30,11 @@
 #   Module 11    - Databases/SQL: the VaultDB class stores the vault in
 #                   SQLite (CREATE TABLE, INSERT with ? placeholders,
 #                   SELECT and DELETE queries, connection closed in __del__).
+#   Module 12     - Data on the Web: the Breach Check uses requests to query
+#                   the Have I Been Pwned Pwned Passwords range API, sending
+#                   only the first 5 characters of the password's SHA-1 hash.
 
+import hashlib
 import os
 import random
 import re
@@ -38,6 +42,7 @@ import sqlite3
 import string
 
 import pandas as pd
+import requests
 
 # ----- Menu option constants -----
 MENU_CHECK = 1
@@ -48,10 +53,11 @@ MENU_SEARCH = 5
 MENU_DELETE = 6
 MENU_ANALYZE = 7
 MENU_REPORT = 8
-MENU_EXIT = 9
+MENU_BREACH = 9
+MENU_EXIT = 10
 VALID_MENU_OPTIONS = (MENU_CHECK, MENU_GENERATE, MENU_SAVE, MENU_VIEW,
                       MENU_SEARCH, MENU_DELETE, MENU_ANALYZE, MENU_REPORT,
-                      MENU_EXIT)
+                      MENU_BREACH, MENU_EXIT)
 
 # ----- Password rule constants -----
 MIN_PASSWORD_LENGTH = 8
@@ -107,6 +113,19 @@ AVERAGE_DECIMAL_PLACES = 1
 REPORT_COLUMNS = ["service", "username", "masked", "length", "score", "label"]
 WEAKEST_SORT_COLUMNS = ["score", "length"]
 WEAKEST_DISPLAY_COLUMNS = ["service", "username", "masked", "label"]
+
+# ----- Breach Check constants (Module 12) -----
+PWNED_API_URL = "https://api.pwnedpasswords.com/range/"
+HASH_PREFIX_LENGTH = 5
+REQUEST_TIMEOUT_SECONDS = 10
+API_HEADERS = {
+    "User-Agent": "IS241-Password-Security-Toolkit",
+    "Add-Padding": "true",
+}
+RESPONSE_SEPARATOR = ":"
+RESPONSE_FIELD_COUNT = 2
+RESPONSE_SUFFIX_INDEX = 0
+RESPONSE_COUNT_INDEX = 1
 
 # ----- A set of common weak passwords (Module 5/6: set) -----
 COMMON_WEAK_PASSWORDS = {
@@ -757,6 +776,89 @@ def summarize_vault(dataframe):
     return (average_length, label_counts, weakest)
 
 
+def sha1_hash(password):
+    """Return the uppercase SHA-1 hex digest of a password.
+
+    Args:
+        password (str): the password to hash.
+
+    Returns:
+        str: the 40-character uppercase SHA-1 hash.
+    """
+    return hashlib.sha1(password.encode("utf-8")).hexdigest().upper()
+
+
+def count_in_range_response(response_text, suffix):
+    """Find a hash suffix in a Pwned Passwords range API response.
+
+    Each response line looks like 'SUFFIX:COUNT'. Lines that do not
+    match that shape are skipped.
+
+    Args:
+        response_text (str): the body returned by the range API.
+        suffix (str): the uppercase hash characters after the prefix.
+
+    Returns:
+        int: how many times the password was leaked (0 if not listed).
+    """
+    count = 0
+    for line in response_text.splitlines():
+        parts = line.strip().split(RESPONSE_SEPARATOR)
+        if len(parts) == RESPONSE_FIELD_COUNT:
+            if parts[RESPONSE_SUFFIX_INDEX].upper() == suffix:
+                try:
+                    count = int(parts[RESPONSE_COUNT_INDEX])
+                except ValueError:
+                    count = 0
+    return count
+
+
+def check_pwned_password(password):
+    """Ask Have I Been Pwned how often a password has been leaked.
+
+    Uses k-anonymity: only the first HASH_PREFIX_LENGTH characters of
+    the SHA-1 hash are sent. The API returns every suffix that shares
+    that prefix, and the match is found locally, so neither the
+    password nor its full hash ever leaves this computer.
+
+    Args:
+        password (str): the password to check.
+
+    Returns:
+        tuple: (count, error_message). On success count is an int
+               (0 if never leaked) and error_message is "". On failure
+               count is None and error_message explains what went wrong.
+
+    Side effects:
+        Sends one HTTPS request to the Pwned Passwords API.
+    """
+    full_hash = sha1_hash(password)
+    prefix = full_hash[:HASH_PREFIX_LENGTH]
+    suffix = full_hash[HASH_PREFIX_LENGTH:]
+    count = None
+    error_message = ""
+
+    try:
+        response = requests.get(PWNED_API_URL + prefix, headers=API_HEADERS,
+                                timeout=REQUEST_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        count = count_in_range_response(response.text, suffix)
+    except requests.exceptions.Timeout:
+        error_message = ("The breach check timed out after " +
+                         str(REQUEST_TIMEOUT_SECONDS) +
+                         " seconds. Please try again later.")
+    except requests.exceptions.ConnectionError:
+        error_message = ("Could not reach the Have I Been Pwned API. "
+                         "Check your internet connection.")
+    except requests.exceptions.HTTPError as error:
+        error_message = ("The Have I Been Pwned API returned an error (" +
+                         str(error) + ").")
+    except requests.exceptions.RequestException as error:
+        error_message = "The breach check failed: " + str(error)
+
+    return (count, error_message)
+
+
 def service_sort_key(credential):
     """Return the key used to sort credentials by service name.
 
@@ -825,6 +927,7 @@ def display_menu():
     print(str(MENU_DELETE) + ") Delete a credential")
     print(str(MENU_ANALYZE) + ") Analyze a breach log file")
     print(str(MENU_REPORT) + ") Vault Report (password statistics)")
+    print(str(MENU_BREACH) + ") Breach Check (Have I Been Pwned)")
     print(str(MENU_EXIT) + ") Exit")
     print("-" * LINE_WIDTH)
 
@@ -975,6 +1078,27 @@ def do_vault_report():
         print(weakest[WEAKEST_DISPLAY_COLUMNS].to_string(index=False))
 
 
+def do_breach_check():
+    """Handle the 'Breach Check' menu action (Module 12: web data).
+
+    Side effects:
+        Sends one request to the Pwned Passwords API and prints the
+        result or a clear error message.
+    """
+    password = get_non_empty_text("Enter a password to check for leaks: ")
+    print("Checking... only the first " + str(HASH_PREFIX_LENGTH) +
+          " characters of the password's SHA-1 hash are sent.")
+    count, error_message = check_pwned_password(password)
+    print("")
+    if count is None:
+        print("Breach check unavailable: " + error_message)
+    elif count > 0:
+        print("WARNING: this password has appeared " + format(count, ",") +
+              " time(s) in known data breaches. Do not use it.")
+    else:
+        print("Good news: this password was not found in any known breach.")
+
+
 def main():
     """Run the toolkit menu until the user chooses to exit."""
     print("Welcome to the Password Security Toolkit.")
@@ -998,6 +1122,8 @@ def main():
             do_analyze_log()
         elif choice == MENU_REPORT:
             do_vault_report()
+        elif choice == MENU_BREACH:
+            do_breach_check()
         elif choice == MENU_EXIT:
             running = False
 
